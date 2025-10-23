@@ -66,11 +66,23 @@ def setup_pinecone_rag():
         openai_api_key = get_api_key()  # Your existing function
         pinecone_api_key = st.session_state.get('pinecone_api_key')
         pinecone_index_name = st.session_state.get('pinecone_index_name')
-        
+
+        logger.info(f"Setting up Pinecone RAG with index: {pinecone_index_name}")
+
         if not all([openai_api_key, pinecone_api_key, pinecone_index_name]):
-            st.error("Missing required API keys or configuration. Check secrets.toml")
+            missing = []
+            if not openai_api_key:
+                missing.append("OpenAI API key")
+            if not pinecone_api_key:
+                missing.append("Pinecone API key")
+            if not pinecone_index_name:
+                missing.append("Pinecone index name")
+
+            error_msg = f"Missing required configuration: {', '.join(missing)}. Check secrets.toml"
+            st.error(f"❌ {error_msg}")
+            logger.error(error_msg)
             return False
-        
+
         # Initialize Pinecone RAG system
         with st.spinner("Connecting to Pinecone and initializing RAG system..."):
             st.session_state.rag_system = PineconeRAG(
@@ -78,16 +90,33 @@ def setup_pinecone_rag():
                 pinecone_api_key=pinecone_api_key,
                 pinecone_index_name=pinecone_index_name,
                 embedding_model=st.session_state.get('embedding_model', 'text-embedding-3-small'),
-                llm_model=st.session_state.get('llm_model', 'gpt-4o-mini')
+                llm_model=st.session_state.get('llm_model', 'gpt-5-nano')
             )
-            
+
         st.session_state.system_initialized = True
         st.success("✅ Connected to Pinecone RAG system successfully!")
+        logger.info("Pinecone RAG system initialized successfully")
         return True
-        
+
+    except ValueError as ve:
+        # Specific error from PineconeRAG initialization
+        st.error(f"❌ Configuration Error: {str(ve)}")
+        logger.error(f"Pinecone configuration error: {str(ve)}")
+        return False
     except Exception as e:
         st.error(f"❌ Error connecting to Pinecone: {str(e)}")
-        logger.error(f"Pinecone connection error: {str(e)}")
+        logger.error(f"Pinecone connection error: {str(e)}", exc_info=True)
+
+        # Provide helpful troubleshooting tips
+        with st.expander("🔍 Troubleshooting Tips"):
+            st.markdown("""
+            **Common Issues:**
+            1. **Invalid API Key**: Check your Pinecone API key in secrets.toml
+            2. **Wrong Index Name**: Verify the index name matches your Pinecone dashboard
+            3. **Empty Index**: Ensure you've uploaded documents to your Pinecone index
+            4. **Network Issues**: Check your internet connection
+            5. **SDK Version**: Try running `pip install --upgrade pinecone-client`
+            """)
         return False
     
 
@@ -604,6 +633,37 @@ def main():
         if not st.session_state.system_initialized:
             if st.button("🚀 Connect to Pinecone RAG System", type="primary"):
                 setup_pinecone_rag()
+        else:
+            st.success("✅ Pinecone RAG System Connected")
+
+            # Add diagnostics button
+            if st.button("🔍 View Pinecone Diagnostics"):
+                with st.spinner("Running diagnostics..."):
+                    try:
+                        rag_system = st.session_state.rag_system
+                        stats = rag_system.index.describe_index_stats()
+
+                        st.write("**Pinecone Index Statistics:**")
+                        st.json({
+                            "total_vectors": stats.get('total_vector_count', 0),
+                            "dimension": stats.get('dimension', 'unknown'),
+                            "namespaces": stats.get('namespaces', {}),
+                            "index_fullness": stats.get('index_fullness', 0)
+                        })
+
+                        # Test query
+                        st.write("**Test Query:**")
+                        test_docs = rag_system.search_documents("disability research", top_k=3)
+                        if test_docs:
+                            st.success(f"✅ Found {len(test_docs)} test documents")
+                            for i, doc in enumerate(test_docs[:3]):
+                                st.write(f"{i+1}. Score: {doc['score']:.3f} - {doc['source']['file_name']}")
+                        else:
+                            st.warning("⚠️ No documents found in test query. Your index might be empty.")
+
+                    except Exception as e:
+                        st.error(f"Diagnostic error: {str(e)}")
+                        logger.error(f"Diagnostic error: {e}", exc_info=True)
 
 
         # Show dataset status
@@ -653,12 +713,27 @@ def main():
                 # Use Pinecone RAG if available, otherwise fall back to original method
                 if st.session_state.system_initialized and st.session_state.rag_system:
                     # Use Pinecone RAG system
+                    logger.info(f"Using Pinecone RAG for query: {prompt}")
                     rag_response = st.session_state.rag_system.chat(
-                        prompt, 
+                        prompt,
                         chat_history=st.session_state.chat_history[:-1],  # Exclude current user message
-                        top_k=5
+                        top_k=20
                     )
-                    
+
+                    # Check if we got documents back
+                    num_sources = rag_response.get("total_documents", 0)
+                    if num_sources == 0:
+                        logger.warning("No documents retrieved from Pinecone")
+                        # Add a note to the response
+                        rag_response["response"] = (
+                            "⚠️ **Note:** No relevant research papers were found in the Pinecone database for this query. "
+                            "This might mean:\n"
+                            "1. Your Pinecone index is empty (no papers uploaded yet)\n"
+                            "2. The query doesn't match any indexed content\n"
+                            "3. There's a namespace mismatch\n\n"
+                            f"{rag_response['response']}"
+                        )
+
                     # Format response to match expected structure
                     response = {
                         "content": rag_response["response"],
@@ -666,14 +741,16 @@ def main():
                             {
                                 "name": f"{source['file_name']} (Chunk {source['chunk']})",
                                 "url": "#pinecone_document",
-                                "relevance": f"{'score':.2f}" if 'score' in locals() else "N/A",
+                                "relevance": f"{source.get('score', 0):.2f}",
                                 "type": "pinecone"
                             }
                             for source in rag_response.get("sources", [])
                         ]
                     }
+                    logger.info(f"Retrieved {num_sources} documents from Pinecone")
                 else:
                     # Fall back to original method
+                    logger.info("Pinecone RAG not initialized, using fallback method")
                     api_key = get_api_key()
                     response = generate_enhanced_response(
                         prompt,

@@ -1,4 +1,3 @@
-import streamlit as st
 from openai import OpenAI
 from pinecone import Pinecone
 from typing import List, Dict, Any
@@ -10,28 +9,39 @@ class PineconeRAG:
     def __init__(self,
                  openai_api_key: str,
                  pinecone_api_key: str,
-                 pinecone_index_name: str, 
+                 pinecone_index_name: str,
                  embedding_model: str = "text-embedding-3-small",
                  llm_model: str = "gpt-5-nano"):
-        
+
         # Initialize OpenAI client
         self.openai_client = OpenAI(api_key=openai_api_key)
         self.embedding_model = embedding_model
         self.llm_model = llm_model
-        
+
         # Initialize Pinecone first
-        self.pc = Pinecone(
-            api_key=pinecone_api_key,
-        )
-        
+        try:
+            self.pc = Pinecone(api_key=pinecone_api_key)
+            logger.info("Successfully initialized Pinecone client")
+        except Exception as e:
+            logger.error(f"Failed to initialize Pinecone client: {e}")
+            raise ValueError(f"Pinecone initialization failed: {str(e)}")
+
         # Then try to connect to the index
         try:
             self.index = self.pc.Index(pinecone_index_name)
             logger.info(f"Successfully connected to index: {pinecone_index_name}")
+
+            # Verify index connection by getting stats
+            stats = self.index.describe_index_stats()
+            logger.info(f"Index stats - Total vectors: {stats.get('total_vector_count', 0)}, Dimension: {stats.get('dimension', 'unknown')}")
+
+            if stats.get('total_vector_count', 0) == 0:
+                logger.warning("⚠️ Pinecone index is empty! No vectors found. Please upload research papers first.")
+
         except Exception as e:
-            logger.error(f"Failed to connect to Pinecone index: {e}")
-            raise
-    
+            logger.error(f"Failed to connect to Pinecone index '{pinecone_index_name}': {e}")
+            raise ValueError(f"Pinecone index connection failed: {str(e)}. Please check your index name and API key.")
+
         logger.info(f"Initialized PineconeRAG with index: {pinecone_index_name}")
 
     def get_model_config(self, model: str) -> dict:
@@ -86,36 +96,67 @@ class PineconeRAG:
     def search_documents(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
         """Search for relevant documents in Pinecone"""
         try:
+            logger.info(f"Searching for query: '{query}' with top_k={top_k}")
+
             # Get query embedding
             query_embedding = self.get_embedding(query)
-            
-            # Search Pinecone
-            results = self.index.query(
-                vector=query_embedding,
-                top_k=top_k,
-                include_metadata=True,
-                namespace="__default__",
-                filter={}
-            )
-            
+            logger.info(f"Generated embedding of dimension: {len(query_embedding)}")
+
+            # Search Pinecone - try default namespace first, then empty string
+            namespaces_to_try = ["", "default", "__default__"]
+            results = None
+
+            for namespace in namespaces_to_try:
+                try:
+                    logger.info(f"Trying namespace: '{namespace}'")
+                    results = self.index.query(
+                        vector=query_embedding,
+                        top_k=top_k,
+                        include_metadata=True,
+                        namespace=namespace
+                    )
+
+                    # Check if we got results
+                    if results and results.get("matches") and len(results["matches"]) > 0:
+                        logger.info(f"Found {len(results['matches'])} matches in namespace '{namespace}'")
+                        break
+                    else:
+                        logger.info(f"No matches found in namespace '{namespace}'")
+                except Exception as ns_error:
+                    logger.warning(f"Error querying namespace '{namespace}': {ns_error}")
+                    continue
+
+            # If no results found after trying all namespaces
+            if not results or not results.get("matches"):
+                logger.warning(f"⚠️ No documents found for query: '{query}'. The index might be empty or using a different namespace.")
+                return []
+
             # Format results
             documents = []
-            for match in results["matches"]:
-                documents.append({
-                    'content': match['metadata']['text'],
-                    'score': match['score'],
-                    'source': {
-                        'file_name': match['metadata']['filename'],
-                        'chunk': match['metadata']['chunk'],
-                        'total_chunks': match['metadata'].get('total_chunks', 'Unknown'),
-                        'source_type': 'PDF',
-                        'score': match['score']  # Include score in source for easy access
-                    }
-                })
+            for i, match in enumerate(results["matches"]):
+                try:
+                    # Safely extract metadata
+                    metadata = match.get('metadata', {})
+                    documents.append({
+                        'content': metadata.get('text', '[No text content]'),
+                        'score': match.get('score', 0.0),
+                        'source': {
+                            'file_name': metadata.get('filename', 'Unknown'),
+                            'chunk': metadata.get('chunk', 'Unknown'),
+                            'total_chunks': metadata.get('total_chunks', 'Unknown'),
+                            'source_type': 'PDF',
+                            'score': match.get('score', 0.0)
+                        }
+                    })
+                except Exception as doc_error:
+                    logger.error(f"Error processing match {i}: {doc_error}")
+                    continue
+
+            logger.info(f"Successfully retrieved {len(documents)} documents")
             return documents
-            
+
         except Exception as e:
-            logger.error(f"Error searching documents: {e}")
+            logger.error(f"Error searching documents: {e}", exc_info=True)
             return []
 
     def generate_response(self, query: str, documents: List[Dict], chat_history: List = None) -> Dict[str, Any]:
