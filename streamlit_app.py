@@ -10,7 +10,7 @@ from typing import Dict
 import hmac
 import PyPDF2
 from io import BytesIO
-from pinecone_rag import PineconeRAG  
+from github_rag import GitHubRAG
 from bs4 import BeautifulSoup
 # Import authentication module
 from auth import check_password, get_api_key
@@ -59,35 +59,33 @@ def initialize_session_state():
     for key, default_value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = default_value
-def setup_pinecone_rag():
-    """Setup the Pinecone RAG system"""
+def setup_github_rag():
+    """Initialize GitHubRAG — called automatically on first authenticated page load."""
     try:
-        # Get API keys from secrets and session state
-        openai_api_key = get_api_key()  # Your existing function
-        pinecone_api_key = st.session_state.get('pinecone_api_key')
-        pinecone_index_name = st.session_state.get('pinecone_index_name')
-        
-        if not all([openai_api_key, pinecone_api_key, pinecone_index_name]):
-            st.error("Missing required API keys or configuration. Check secrets.toml")
-            return False
-        
-        # Initialize Pinecone RAG system
-        with st.spinner("Connecting to Pinecone and initializing RAG system..."):
-            st.session_state.rag_system = PineconeRAG(
+        openai_api_key = get_api_key()
+        github_token = st.secrets["github_token"]
+        repo = st.secrets.get("github_repo", "botanabro/access-pinecone")
+
+        with st.spinner("Loading corpus from GitHub Release..."):
+            st.session_state.rag_system = GitHubRAG(
                 openai_api_key=openai_api_key,
-                pinecone_api_key=pinecone_api_key,
-                pinecone_index_name=pinecone_index_name,
-                embedding_model=st.session_state.get('embedding_model', 'text-embedding-3-small'),
-                llm_model=st.session_state.get('llm_model', 'gpt-4o-mini')
+                github_token=github_token,
+                repo=repo,
+                llm_model=st.session_state.get("llm_model", "gpt-5-nano"),
             )
-            
+
+        n = st.session_state.rag_system.embeddings.shape[0]
+        if n > 0:
+            st.success(f"✅ Corpus loaded: {n} chunks")
+        else:
+            st.info("ℹ️ Corpus is empty — upload PDFs to build it.")
+
         st.session_state.system_initialized = True
-        st.success("✅ Connected to Pinecone RAG system successfully!")
         return True
-        
+
     except Exception as e:
-        st.error(f"❌ Error connecting to Pinecone: {str(e)}")
-        logger.error(f"Pinecone connection error: {str(e)}")
+        st.error(f"❌ Error initializing RAG system: {str(e)}")
+        logger.error(f"GitHubRAG init error: {str(e)}")
         return False
     
 
@@ -221,48 +219,6 @@ def get_relevant_sources(prompt: str, api_key: str, top_k: int = 2):
     similarities.sort(key=lambda x: x[1], reverse=True)
     return similarities[:top_k]
 
-import bcrypt
-import streamlit as st
-
-def check_password():
-    """Returns True if the user entered the correct password."""
-    
-    def password_entered():
-        """Check if entered password matches the bcrypt hash in secrets."""
-        entered_password = st.session_state["password"]
-        stored_hash = st.secrets["app_password"]
-        
-        # Verify bcrypt hash
-        if bcrypt.checkpw(entered_password.encode('utf-8'), stored_hash.encode('utf-8')):
-            st.session_state["password_correct"] = True
-            # Clear password from session for security
-            del st.session_state["password"]
-        else:
-            st.session_state["password_correct"] = False
-
-    # Return True if password already validated
-    if st.session_state.get("password_correct", False):
-        return True
-
-    # Show password input
-    st.text_input(
-        "🔐 Enter Application Password", 
-        type="password", 
-        on_change=password_entered, 
-        key="password",
-        help="Enter the password to access ACCESS"
-    )
-    
-    if "password_correct" in st.session_state and not st.session_state["password_correct"]:
-        st.error("🚫 Incorrect password - please try again")
-    
-    return False
-
-
-def get_api_key():
-    """Get the OpenAI API key from secrets."""
-    return st.secrets["openai_api_key"]
-
 def display_chat_message(message: Dict, is_user: bool = True):
     """Display a chat message with enhanced source information including Pinecone."""
     role = "user" if is_user else "assistant"
@@ -276,8 +232,8 @@ def display_chat_message(message: Dict, is_user: bool = True):
                     relevance = source.get('relevance', 'N/A')
                     source_type = source.get('type', 'dataset')
                     
-                    if source_type == 'pinecone':
-                        st.markdown(f"🔍 **{name}** (Pinecone - relevance: {relevance})")
+                    if source_type == 'corpus':
+                        st.markdown(f"🔍 **{name}** (Corpus - relevance: {relevance})")
                     elif source_type == 'pdf':
                         st.markdown(f"📄 **{name}** (PDF - relevance: {relevance})")
                     else:
@@ -458,7 +414,11 @@ def main():
     if not check_password():
         st.info("🔐 Please enter the password to access the application.")
         st.stop()
-    
+
+    # Auto-initialize RAG on first authenticated load
+    if not st.session_state.system_initialized:
+        setup_github_rag()
+
     # User is authenticated - show main application
     with st.sidebar:
         st.success("✅ Access Granted")
@@ -543,6 +503,22 @@ def main():
                     
                     if new_pdfs:
                         st.success(f"✅ Processed {len(new_pdfs)} PDF(s)")
+                        if st.session_state.system_initialized and st.session_state.rag_system:
+                            rag = st.session_state.rag_system
+                            with st.spinner("Embedding and uploading to GitHub Release..."):
+                                for pdf_name, pdf_data in new_pdfs.items():
+                                    chunks = pdf_data["chunks"]
+                                    total = len(chunks)
+                                    try:
+                                        rag.add_documents(
+                                            texts=chunks,
+                                            filenames=[pdf_name] * total,
+                                            chunk_indices=list(range(total)),
+                                            total_chunks=[total] * total,
+                                        )
+                                        st.success(f"✅ {pdf_name}: {total} chunks added to corpus")
+                                    except Exception as e:
+                                        st.error(f"❌ Upload failed for {pdf_name}: {e}")
                         st.rerun()
                     else:
                         st.error("❌ No valid PDFs found")
@@ -577,33 +553,12 @@ def main():
                 st.rerun()
         else:
             st.info("No PDFs uploaded yet")
-        # Add to your sidebar configuration section
-        st.sidebar.subheader("🔧 Pinecone Configuration")
-
-        # Get Pinecone credentials from secrets
-        try:
-            pinecone_api_key = st.secrets["pinecone_api_key"]
-            pinecone_index_name = st.secrets["pinecone_index_name"] 
-            pinecone_environment = st.secrets["pinecone_environment"]
-            
-            # Store in session state
-            st.session_state.pinecone_api_key = pinecone_api_key
-            st.session_state.pinecone_index_name = pinecone_index_name
-            st.session_state.pinecone_environment = pinecone_environment
-            
-            # Show status instead of inputs
-            st.sidebar.success("✅ Pinecone credentials loaded")
-            st.sidebar.write(f"**Index:** {pinecone_index_name}")
-            st.sidebar.write(f"**Environment:** {pinecone_environment}")
-            
-        except KeyError as e:
-            st.sidebar.error(f"❌ Missing Pinecone secret: {e}")
-            st.sidebar.info("Add Pinecone credentials to secrets.toml")
-
-        # Initialize system button
-        if not st.session_state.system_initialized:
-            if st.button("🚀 Connect to Pinecone RAG System", type="primary"):
-                setup_pinecone_rag()
+        st.sidebar.subheader("🔧 RAG System")
+        if st.session_state.system_initialized and st.session_state.rag_system:
+            n = st.session_state.rag_system.embeddings.shape[0]
+            st.sidebar.success(f"✅ Corpus: {n} chunks")
+        else:
+            st.sidebar.warning("⚠️ RAG not initialized")
 
 
         # Show dataset status
@@ -650,27 +605,24 @@ def main():
             display_chat_message(user_message, is_user=True)
 
             with st.spinner("🤔 Thinking..."):
-                # Use Pinecone RAG if available, otherwise fall back to original method
+                # Use GitHub RAG if available, otherwise fall back to original method
                 if st.session_state.system_initialized and st.session_state.rag_system:
-                    # Use Pinecone RAG system
                     rag_response = st.session_state.rag_system.chat(
-                        prompt, 
-                        chat_history=st.session_state.chat_history[:-1],  # Exclude current user message
-                        top_k=5
+                        prompt,
+                        chat_history=st.session_state.chat_history[:-1],
+                        top_k=5,
                     )
-                    
-                    # Format response to match expected structure
                     response = {
                         "content": rag_response["response"],
                         "sources": [
                             {
-                                "name": f"{source['file_name']} (Chunk {source['chunk']})",
-                                "url": "#pinecone_document",
-                                "relevance": f"{'score':.2f}" if 'score' in locals() else "N/A",
-                                "type": "pinecone"
+                                "name": f"{src['file_name']} (Chunk {src['chunk']})",
+                                "url": "#corpus_document",
+                                "relevance": f"{src['score']:.2f}",
+                                "type": "corpus",
                             }
-                            for source in rag_response.get("sources", [])
-                        ]
+                            for src in rag_response.get("sources", [])
+                        ],
                     }
                 else:
                     # Fall back to original method
